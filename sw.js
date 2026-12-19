@@ -1,9 +1,9 @@
 // Offline support: cache the app shell; serve cache-first, refresh in the background.
-const VERSION = 'habla-v2';
+const VERSION = 'habla-v3';
 const FILES = ['./', './index.html', './manifest.webmanifest', './css/app.css',
   './js/app.js', './js/lesson.js', './js/session.js', './js/course.js', './js/course-a.js', './js/course-b.js',
   './js/text.js', './js/srs.js', './js/store.js', './js/speech.js', './js/sound.js', './js/mascot.js',
-  './js/icons.js', './js/achievements.js', './icons/apple-touch-icon.png', './icons/icon-192.png', './icons/icon-512.png'];
+  './js/icons.js', './js/achievements.js', './js/sync.js', './icons/apple-touch-icon.png', './icons/icon-192.png', './icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(VERSION).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));

@@ -1,6 +1,6 @@
 // The lesson runner: renders each exercise, checks answers, gives coaching feedback, and records progress.
 import { ITEMS, FILLS, TIPS, UNITS, unitById, nodeById } from './course.js';
-import { S, save, today, streak, maybeEarnFreeze } from './store.js';
+import { S, save, today, myToday, streak, maybeEarnFreeze } from './store.js';
 import { review, seed } from './srs.js';
 import { check, display, hintsOf, stripHints, esc, speechScore, expand, norm } from './text.js';
 import { speak, listen, unlockAudio, stopSpeaking, sttAvailable } from './speech.js';
@@ -446,9 +446,10 @@ function finish() {
     if (!graded.length) { xp = 0; title = 'All done'; }
   }
 
-  const d = today();
-  const wasAlive = d.sessions > 0;
+  const wasAlive = today().sessions > 0;
+  const d = myToday();
   d.xp += xp; d.secs += secs; d.right += firstRight; d.total += graded.length; d.sessions++;
+  save(); // updates the all-device day totals used by streaks
   S._justStudied = true;
   const earned = maybeEarnFreeze();
   const ach = checkAchievements();

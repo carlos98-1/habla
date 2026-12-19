@@ -20,9 +20,30 @@ const DEFAULTS = () => ({
   ach: {},        // achievementId → ts
   counts: { speak: 0, listen: 0, reviews: 0, perfect: 0 },
   seenTips: {},
+  deviceId: Math.random().toString(36).slice(2, 10),
+  parts: {},      // 'YYYY-MM-DD' → deviceId → { xp, secs, right, total, sessions } (days = sum of parts)
+  extra: {},      // itemId → answers the learner taught Habla to accept
+  sync: null,     // { gistId, token, last } (this device only, never exported)
 });
+const FIELDS = ['xp', 'secs', 'right', 'total', 'sessions'];
 
-export let S = loadLocal() || DEFAULTS();
+// Older saves only had S.days: treat that as this device's share.
+function migrate(st) {
+  if (st && Object.keys(st.days || {}).length && !Object.keys(st.parts || {}).length)
+    for (const [k, d] of Object.entries(st.days)) st.parts[k] = { [st.deviceId]: { ...d } };
+  return st;
+}
+function recomputeDays() {
+  const days = {};
+  for (const [k, devs] of Object.entries(S.parts)) {
+    const sum = { xp: 0, secs: 0, right: 0, total: 0, sessions: 0 };
+    for (const d of Object.values(devs)) for (const f of FIELDS) sum[f] += d[f] || 0;
+    days[k] = sum;
+  }
+  S.days = days;
+}
+
+export let S = migrate(loadLocal()) || DEFAULTS();
 
 // Progress is written to BOTH localStorage and IndexedDB. Safari Home Screen / Dock web apps can drop
 // recent localStorage writes when the app is closed; IndexedDB transactions are committed to disk.
@@ -62,7 +83,7 @@ export async function init() {
   try {
     const raw = await Promise.race([idbGet(), new Promise((r) => setTimeout(() => r(null), 1500))]);
     if (raw) {
-      const fromDb = { ...DEFAULTS(), ...JSON.parse(raw) };
+      const fromDb = migrate({ ...DEFAULTS(), ...JSON.parse(raw) });
       const local = loadLocal();
       if (!local || (fromDb.updated || 0) > (local.updated || 0)) S = fromDb;
     }
@@ -76,17 +97,22 @@ function write() {
   try { localStorage.setItem(KEY, json); } catch (e) { console.warn('save failed', e); }
   idbSet(json).then(() => { lastSaved = Date.now(); }).catch((e) => console.warn('idb save failed', e));
 }
-export function save() { S.updated = Date.now(); write(); }
+export function save() { S.updated = Date.now(); recomputeDays(); write(); }
 // Flush when the app is hidden or closed (iOS rarely fires unload).
 const flush = () => { if (S.onboarded) write(); };
 document.addEventListener('visibilitychange', () => { if (document.hidden) flush(); });
 window.addEventListener('pagehide', flush);
 export function reset() { S = DEFAULTS(); save(); }
 
+// Today's totals across all devices (read only).
 export function today() {
+  return S.days[dayKey()] || { xp: 0, secs: 0, right: 0, total: 0, sessions: 0 };
+}
+// This device's share of today (the one to add to). Call save() afterwards.
+export function myToday() {
   const k = dayKey();
-  if (!S.days[k]) S.days[k] = { xp: 0, secs: 0, right: 0, total: 0, sessions: 0 };
-  return S.days[k];
+  S.parts[k] = S.parts[k] || {};
+  return (S.parts[k][S.deviceId] = S.parts[k][S.deviceId] || { xp: 0, secs: 0, right: 0, total: 0, sessions: 0 });
 }
 
 // Streak: consecutive days with a session (or a freeze), ending today or yesterday.
@@ -124,7 +150,7 @@ export function maybeEarnFreeze() {
 export function totalXP() { return Object.values(S.days).reduce((a, d) => a + (d.xp || 0), 0); }
 
 // ---------- Backup ----------
-export function exportJSON() { return JSON.stringify({ app: 'habla', ...S }); }
+export function exportJSON() { const { sync, ...rest } = S; return JSON.stringify({ app: 'habla', ...rest }); }
 
 async function gz(str) {
   if (!('CompressionStream' in window)) return null;
@@ -161,9 +187,18 @@ export function merge(other) {
     const mine = S.cards[id];
     if (!mine || (c.last || 0) > (mine.last || 0)) S.cards[id] = c;
   }
-  for (const [k, d] of Object.entries(o.days)) {
-    const m = S.days[k] || {};
-    S.days[k] = Object.fromEntries(['xp', 'secs', 'right', 'total', 'sessions'].map((f) => [f, Math.max(m[f] || 0, d[f] || 0)]));
+  migrate(o);
+  // Each device's daily numbers only grow, so take the max per device, then sum across devices.
+  for (const [k, devs] of Object.entries(o.parts)) {
+    S.parts[k] = S.parts[k] || {};
+    for (const [dev, d] of Object.entries(devs)) {
+      const m = S.parts[k][dev] || {};
+      S.parts[k][dev] = Object.fromEntries(FIELDS.map((f) => [f, Math.max(m[f] || 0, d[f] || 0)]));
+    }
+  }
+  for (const [id, langs] of Object.entries(o.extra || {})) {
+    const m = S.extra[id] = S.extra[id] || { es: [], en: [] };
+    for (const l of ['es', 'en']) m[l] = [...new Set([...(m[l] || []), ...((langs || {})[l] || [])])];
   }
   for (const [id, v] of Object.entries(o.done)) if (!S.done[id] || (v.acc || 0) > (S.done[id].acc || 0)) S.done[id] = v;
   Object.assign(S.tested, o.tested);
@@ -177,4 +212,9 @@ export function merge(other) {
   S.onboarded = S.onboarded || o.onboarded;
   save();
 }
-export function replaceWith(other) { S = { ...DEFAULTS(), ...other }; delete S.app; save(); }
+export function replaceWith(other) {
+  const keep = { deviceId: S.deviceId, sync: S.sync };
+  S = migrate({ ...DEFAULTS(), ...other, ...keep }); delete S.app; save();
+}
+// Did the other copy contain anything this device doesn't have yet? (used to decide whether to re-render)
+export const fingerprint = () => `${Object.keys(S.cards).length}:${Object.values(S.cards).reduce((a, c) => a + (c.last || 0), 0)}:${JSON.stringify(S.days[dayKey()] || {})}`;

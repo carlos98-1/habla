@@ -9,6 +9,7 @@ import { I } from './icons.js';
 import { buildLesson, buildPractice, buildUnitTest, speakingOk } from './session.js';
 import { runSession, toastIn } from './lesson.js';
 import { ACH } from './achievements.js';
+import { connect, disconnect, syncNow, isConnected, connectCode, TOKEN_URL } from './sync.js';
 
 const app = document.getElementById('app');
 const $ = (sel, el = document) => el.querySelector(sel);
@@ -99,7 +100,7 @@ function tipOfDay() {
 
 function start(session, after) {
   if (!session.queue.length && session.kind !== 'placement') { toastIn('Nothing to practise here yet. Do a lesson first!'); return; }
-  runSession(session, { onExit: () => { route(); after && after(); } });
+  runSession(session, { onExit: () => { route(); after && after(); syncAndRefresh(); } });
 }
 
 // ---------- Learn ----------
@@ -227,7 +228,7 @@ function installHelp() {
     ? '<ol><li>Tap the <b>Share</b> button in Safari (square with an arrow).</li><li>Scroll and tap <b>Add to Home Screen</b>.</li><li>Tap <b>Add</b>. Habla now opens full-screen, like an app, and works offline.</li></ol>'
     : '<ol><li>In Safari on your Mac, open the <b>File</b> menu (or the Share button).</li><li>Choose <b>Add to Dock…</b></li><li>Habla opens in its own window and works offline.</li></ol>';
   sheet(`<div class="row"><h2 class="grow">Install Habla</h2><button class="icon-btn" data-close>${I.x}</button></div>
-    <div style="margin:12px 0">${steps}</div><p class="muted">Your progress is saved on each device. Move it between your Mac and iPhone from <b>Me → Backup &amp; sync</b>.</p>
+    <div style="margin:12px 0">${steps}</div><p class="muted">Turn on <b>Me → Sync across devices</b> to keep your Mac and iPhone in step automatically.</p>
     <button class="btn block ghost" data-hide>Don’t show this card again</button>`, (el) => {
     $('[data-hide]', el).addEventListener('click', () => { S.hideInstall = true; save(); el.remove(); route(); });
   });
@@ -417,9 +418,12 @@ function meView(view) {
       ${setting('Your name', '', `<input class="sel" data-name value="${esc(S.name || '')}" placeholder="Optional" style="width:150px">`)}
     </div>
 
-    <div class="section-title">Backup &amp; sync</div>
+    <div class="section-title">Sync across devices</div>
+    <div class="card" id="sync-card">${syncCard()}</div>
+
+    <div class="section-title">Backup</div>
     <div class="card">
-      <p class="muted" style="font-size:15px">Progress lives on this device. To move it between your Mac and iPhone, export here and import on the other. <b>Merge</b> combines both, keeping the most recent review of every word.</p>
+      <p class="muted" style="font-size:15px">Save a copy of your progress, or move it by hand. <b>Merge</b> combines both copies, keeping the most recent review of every word.</p>
       <p style="font-size:14px;font-weight:700;color:var(--good-ink)">✓ Progress saved on this device${S.updated ? ` · last saved ${new Date(S.updated).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}` : ''}</p>
       <div class="row" style="flex-wrap:wrap;gap:10px">
         <button class="btn small" data-export-file>${navigator.canShare ? 'Share file' : 'Download file'}</button>
@@ -447,6 +451,7 @@ function meView(view) {
   $('[data-voice]', view).addEventListener('change', (e) => { S.voice = e.target.value; save(); speak('¡Hola! ¿Qué tal?'); });
   $('[data-test-voice]', view).addEventListener('click', () => { unlockAudio(); speak('¡Hola! Me llamo Ruffles. ¿Y tú?'); });
   $('[data-name]', view).addEventListener('change', (e) => { S.name = e.target.value.trim(); save(); route(); });
+  wireSyncCard(view);
   $('[data-export-file]', view).addEventListener('click', exportFile);
   $('[data-export-code]', view).addEventListener('click', exportCodeUI);
   $('[data-import]', view).addEventListener('click', importUI);
@@ -498,6 +503,72 @@ function importUI() {
   });
 }
 
+// ---------- Sync ----------
+const ago = (t) => { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : new Date(t).toLocaleDateString(); };
+function syncCard() {
+  if (isConnected()) {
+    const err = S.sync.error;
+    return `<div class="row">${ruffles(err ? 'think' : 'happy', 56)}<div class="grow">
+        <h3>${err ? 'Sync needs attention' : 'Syncing is on'}</h3>
+        <p class="muted" style="margin:0;font-size:14px">${err ? esc(err) : `Your progress is shared between your devices through your GitHub account. Last synced ${S.sync.last ? ago(S.sync.last) : 'never'}.`}</p></div></div>
+      <div class="row" style="flex-wrap:wrap;gap:10px;margin-top:14px">
+        <button class="btn small" data-sync-now>Sync now</button>
+        <button class="btn small ghost" data-sync-code>Add another device</button>
+        <button class="btn small ghost" data-sync-off>Turn off</button></div>`;
+  }
+  return `<p style="font-size:15px;margin-bottom:10px">Keep your Mac and iPhone in step automatically. Habla saves your progress to a <b>secret Gist</b> on your GitHub account (only you have the link) and syncs whenever you open the app or finish a lesson.</p>
+    <ol style="font-size:15px;padding-left:20px;margin:0 0 12px">
+      <li><a href="${TOKEN_URL}" target="_blank" rel="noopener" style="color:var(--accent-ink);font-weight:700">Create a GitHub token</a>. The “gist” box is already ticked. Set <b>Expiration</b> to <i>No expiration</i>, then click <b>Generate token</b> and copy it.</li>
+      <li>Paste it below and tap <b>Connect</b>.</li>
+      <li>On your other device, tap <b>Connect</b> here too and paste the same token (or the code from “Add another device”).</li></ol>
+    <input class="text-input" data-sync-token placeholder="ghp_… or HABLASYNC:…" autocomplete="off" autocapitalize="off" spellcheck="false" style="font-size:16px">
+    <button class="btn block" data-sync-connect style="margin-top:12px">Connect</button>`;
+}
+function wireSyncCard(root) {
+  const card = $('#sync-card', root); if (!card) return;
+  const redraw = () => { card.innerHTML = syncCard(); wireSyncCard(root); };
+  const c = $('[data-sync-connect]', card);
+  if (c) c.addEventListener('click', async () => {
+    c.disabled = true; c.textContent = 'Connecting…';
+    try { await connect($('[data-sync-token]', card).value); toastIn('Sync is on ✓'); route(); }
+    catch (e) { toastIn(e.message); c.disabled = false; c.textContent = 'Connect'; }
+  });
+  const n = $('[data-sync-now]', card);
+  if (n) n.addEventListener('click', async () => { n.disabled = true; n.textContent = 'Syncing…'; await syncNow(); route(); });
+  const code = $('[data-sync-code]', card);
+  if (code) code.addEventListener('click', async () => {
+    const t = connectCode(); let copied = false;
+    try { await navigator.clipboard.writeText(t); copied = true; } catch (e) { /* show it */ }
+    sheet(`<div class="row"><h2 class="grow">Add another device</h2><button class="icon-btn" data-close>${I.x}</button></div>
+      <p class="muted">${copied ? 'Copied! ' : ''}On your other device open Habla → <b>Me → Sync across devices</b> (or “I already use Habla” on the welcome screen) and paste this. Keep it private: it works like a password for your sync file.</p>
+      <textarea class="code" readonly>${esc(t)}</textarea>`, (el) => { const ta = $('textarea', el); ta.addEventListener('focus', () => ta.select()); });
+  });
+  const off = $('[data-sync-off]', card);
+  if (off) off.addEventListener('click', () => { if (confirm('Turn off sync on this device? Your progress stays here and on GitHub.')) { disconnect(); redraw(); } });
+}
+async function syncAndRefresh() {
+  if (!isConnected()) return;
+  const changed = await syncNow();
+  if ((changed || $('#sync-card')) && !$('.lesson') && S.onboarded) route();
+}
+function joinExisting() {
+  sheet(`<div class="row"><h2 class="grow">Sync from your other device</h2><button class="icon-btn" data-close>${I.x}</button></div>
+    <p class="muted">On the device you already use, open <b>Me → Sync across devices → Add another device</b> and copy the code. Then paste it here (your GitHub token works too).</p>
+    <input class="text-input" data-join-input placeholder="HABLASYNC:… or ghp_…" autocomplete="off" autocapitalize="off" spellcheck="false" style="font-size:16px">
+    <button class="btn block" data-join-go style="margin-top:12px">Connect</button>`, (el) => {
+    const b = $('[data-join-go]', el);
+    b.addEventListener('click', async () => {
+      b.disabled = true; b.textContent = 'Connecting…';
+      try {
+        await connect($('[data-join-input]', el).value);
+        el.remove();
+        if (S.onboarded) { location.hash = '#/learn'; route(); toastIn('Welcome back! Your progress is here ✓'); }
+        else toastIn('Connected, but no progress was found yet. Let’s set up.');
+      } catch (e) { toastIn(e.message); b.disabled = false; b.textContent = 'Connect'; }
+    });
+  });
+}
+
 // ---------- Onboarding ----------
 let ob = { step: 0 };
 function onboarding() {
@@ -510,8 +581,9 @@ function obWelcome(c, a) {
   c.innerHTML = `<div style="text-align:center">${ruffles('happy', 170, 'bob')}</div>
     <h1 style="text-align:center">¡Hola! I'm Ruffles.</h1>
     <p class="lead" style="text-align:center">I'll help you actually <b>speak</b> Spanish. I explain the grammar, I never lock you out for mistakes, and I bring words back right before you'd forget them.</p>`;
-  a.innerHTML = `<button class="btn block">Get started</button>`;
-  $('button', a).addEventListener('click', () => { unlockAudio(); next(); });
+  a.innerHTML = `<button class="btn block">Get started</button><button class="link" data-join style="display:block;margin:14px auto 0">I already use Habla on another device</button>`;
+  $('.btn', a).addEventListener('click', () => { unlockAudio(); next(); });
+  $('[data-join]', a).addEventListener('click', joinExisting);
 }
 function obName(c, a) {
   c.innerHTML = `${rufflesSays('What should I call you?', 'happy', 80)}<input class="text-input" placeholder="Your name (optional)" value="${esc(S.name || '')}" autocomplete="given-name">`;
@@ -565,7 +637,13 @@ await init();
 const froze = applyFreezes();
 route();
 if (froze) setTimeout(() => toastIn(`A streak freeze saved your ${streak()}-day streak ❄️`), 600);
-document.addEventListener('visibilitychange', () => { if (!document.hidden && !$('.lesson') && S.onboarded) route(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { syncNow(); return; }
+  if (!$('.lesson') && S.onboarded) route();
+  syncAndRefresh();
+});
+window.addEventListener('online', syncAndRefresh);
+syncAndRefresh();
 
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
   const hadController = !!navigator.serviceWorker.controller;
