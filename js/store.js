@@ -1,0 +1,134 @@
+// Progress storage (localStorage), streaks, achievements bookkeeping, and backup export/import/merge.
+
+const KEY = 'habla.v1';
+export const dayKey = (t = Date.now()) => {
+  const d = new Date(t);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+const addDays = (key, n) => { const [y, m, d] = key.split('-').map(Number); return dayKey(new Date(y, m - 1, d + n).getTime()); };
+
+const DEFAULTS = () => ({
+  v: 1, created: Date.now(), updated: Date.now(), onboarded: false, name: '',
+  goal: 20, accent: 'es-ES', voice: '', rate: 1, speakOn: true, listenOn: true, sfx: true, autoplay: true,
+  strictAccents: false, theme: 'auto', speakPausedUntil: 0,
+  done: {},       // lessonId → { at, acc }
+  tested: {},     // unitId → ts (tested out)
+  cards: {},      // itemId → FSRS card
+  days: {},       // 'YYYY-MM-DD' → { xp, secs, right, total, sessions }
+  frozen: [],     // days covered by a streak freeze
+  freezes: 1, freezeMilestones: [],
+  ach: {},        // achievementId → ts
+  counts: { speak: 0, listen: 0, reviews: 0, perfect: 0 },
+  seenTips: {},
+});
+
+export let S = load();
+
+function load() {
+  try {
+    const raw = localStorage.getItem(KEY);
+    if (raw) return { ...DEFAULTS(), ...JSON.parse(raw) };
+  } catch (e) { console.warn('load failed', e); }
+  return DEFAULTS();
+}
+export function save() {
+  S.updated = Date.now();
+  try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { console.warn('save failed', e); }
+}
+export function reset() { S = DEFAULTS(); save(); }
+
+export function today() {
+  const k = dayKey();
+  if (!S.days[k]) S.days[k] = { xp: 0, secs: 0, right: 0, total: 0, sessions: 0 };
+  return S.days[k];
+}
+
+// Streak: consecutive days with a session (or a freeze), ending today or yesterday.
+export function streak() {
+  const t = dayKey();
+  const active = (k) => (S.days[k] && S.days[k].sessions > 0) || S.frozen.includes(k);
+  let k = active(t) ? t : addDays(t, -1), n = 0;
+  while (active(k)) { n++; k = addDays(k, -1); }
+  return n;
+}
+export const streakAlive = () => { const d = S.days[dayKey()]; return !!(d && d.sessions > 0); };
+
+// On launch: spend freezes to cover missed days (only if the streak would otherwise break).
+export function applyFreezes() {
+  const keys = Object.keys(S.days).filter((k) => S.days[k].sessions > 0).sort();
+  if (!keys.length) return 0;
+  const last = keys[keys.length - 1], t = dayKey();
+  const gap = [];
+  for (let k = addDays(last, 1); k < t; k = addDays(k, 1)) if (!S.frozen.includes(k)) gap.push(k);
+  if (!gap.length || gap.length > S.freezes) return 0;
+  S.frozen.push(...gap); S.freezes -= gap.length; save();
+  return gap.length;
+}
+
+// Earn a freeze every 7-day milestone (max 2 held).
+export function maybeEarnFreeze() {
+  const s = streak();
+  if (s > 0 && s % 7 === 0 && !S.freezeMilestones.includes(dayKey())) {
+    S.freezeMilestones.push(dayKey());
+    if (S.freezes < 2) { S.freezes++; return true; }
+  }
+  return false;
+}
+
+export function totalXP() { return Object.values(S.days).reduce((a, d) => a + (d.xp || 0), 0); }
+
+// ---------- Backup ----------
+export function exportJSON() { return JSON.stringify({ app: 'habla', ...S }); }
+
+async function gz(str) {
+  if (!('CompressionStream' in window)) return null;
+  const cs = new Blob([str]).stream().pipeThrough(new CompressionStream('gzip'));
+  return new Uint8Array(await new Response(cs).arrayBuffer());
+}
+async function gunzip(bytes) {
+  const ds = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+  return await new Response(ds).text();
+}
+const b64 = (u8) => { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode(...u8.subarray(i, i + 0x8000)); return btoa(s); };
+const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+
+export async function exportCode() {
+  const json = exportJSON();
+  const z = await gz(json);
+  return z ? 'HABLA1:' + b64(z) : 'HABLA0:' + btoa(unescape(encodeURIComponent(json)));
+}
+export async function parseBackup(text) {
+  text = text.trim();
+  let json;
+  if (text.startsWith('HABLA1:')) json = await gunzip(unb64(text.slice(7).replace(/\s/g, '')));
+  else if (text.startsWith('HABLA0:')) json = decodeURIComponent(escape(atob(text.slice(7).replace(/\s/g, ''))));
+  else json = text;
+  const data = JSON.parse(json);
+  if (data.app !== 'habla' || !data.cards) throw new Error('This doesn\'t look like a Habla backup.');
+  return data;
+}
+
+// Merge another device's progress into this one: newest review wins per card, days take the max of each field.
+export function merge(other) {
+  const o = { ...DEFAULTS(), ...other };
+  for (const [id, c] of Object.entries(o.cards)) {
+    const mine = S.cards[id];
+    if (!mine || (c.last || 0) > (mine.last || 0)) S.cards[id] = c;
+  }
+  for (const [k, d] of Object.entries(o.days)) {
+    const m = S.days[k] || {};
+    S.days[k] = Object.fromEntries(['xp', 'secs', 'right', 'total', 'sessions'].map((f) => [f, Math.max(m[f] || 0, d[f] || 0)]));
+  }
+  for (const [id, v] of Object.entries(o.done)) if (!S.done[id] || (v.acc || 0) > (S.done[id].acc || 0)) S.done[id] = v;
+  Object.assign(S.tested, o.tested);
+  for (const [id, t] of Object.entries(o.ach)) if (!S.ach[id]) S.ach[id] = t;
+  S.frozen = [...new Set([...S.frozen, ...o.frozen])];
+  S.freezeMilestones = [...new Set([...S.freezeMilestones, ...o.freezeMilestones])];
+  S.freezes = Math.max(S.freezes, o.freezes);
+  for (const f of Object.keys(S.counts)) S.counts[f] = Math.max(S.counts[f] || 0, (o.counts || {})[f] || 0);
+  Object.assign(S.seenTips, o.seenTips);
+  if (!S.name && o.name) S.name = o.name;
+  S.onboarded = S.onboarded || o.onboarded;
+  save();
+}
+export function replaceWith(other) { S = { ...DEFAULTS(), ...other }; delete S.app; save(); }
