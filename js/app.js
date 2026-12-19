@@ -1,6 +1,6 @@
 // Habla: app shell, routing and screens.
 import { UNITS, NODES, ITEMS, FILLS, TIPS, unitById, nodeById } from './course.js';
-import { S, save, reset, streak, streakAlive, applyFreezes, today, totalXP, dayKey, exportJSON, exportCode, parseBackup, merge, replaceWith } from './store.js';
+import { S, save, init, lastSaved, reset, streak, streakAlive, applyFreezes, today, totalXP, dayKey, exportJSON, exportCode, parseBackup, merge, replaceWith } from './store.js';
 import { retrievability, mastered } from './srs.js';
 import { display, stripHints, esc } from './text.js';
 import { speak, spanishVoices, unlockAudio, sttAvailable, ttsAvailable } from './speech.js';
@@ -420,6 +420,7 @@ function meView(view) {
     <div class="section-title">Backup &amp; sync</div>
     <div class="card">
       <p class="muted" style="font-size:15px">Progress lives on this device. To move it between your Mac and iPhone, export here and import on the other. <b>Merge</b> combines both, keeping the most recent review of every word.</p>
+      <p style="font-size:14px;font-weight:700;color:var(--good-ink)">✓ Progress saved on this device${S.updated ? ` · last saved ${new Date(S.updated).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}` : ''}</p>
       <div class="row" style="flex-wrap:wrap;gap:10px">
         <button class="btn small" data-export-file>${navigator.canShare ? 'Share file' : 'Download file'}</button>
         <button class="btn small ghost" data-export-code>Copy code</button>
@@ -560,11 +561,18 @@ function obStart(c, a) {
 }
 
 // ---------- Boot ----------
+await init();
 const froze = applyFreezes();
 route();
 if (froze) setTimeout(() => toastIn(`A streak freeze saved your ${streak()}-day streak ❄️`), 600);
 document.addEventListener('visibilitychange', () => { if (!document.hidden && !$('.lesson') && S.onboarded) route(); });
 
-if ('serviceWorker' in navigator && location.protocol === 'https:') {
-  navigator.serviceWorker.register('./sw.js').catch(() => { /* offline support unavailable */ });
+if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloaded = false;
+  // When a new version installs, reload once so it's used straight away (not on the next launch).
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (hadController && !reloaded && !document.querySelector('.lesson')) { reloaded = true; location.reload(); }
+  });
+  navigator.serviceWorker.register('./sw.js').then((r) => r.update()).catch(() => { /* offline support unavailable */ });
 }

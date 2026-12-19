@@ -22,19 +22,65 @@ const DEFAULTS = () => ({
   seenTips: {},
 });
 
-export let S = load();
+export let S = loadLocal() || DEFAULTS();
 
-function load() {
+// Progress is written to BOTH localStorage and IndexedDB. Safari Home Screen / Dock web apps can drop
+// recent localStorage writes when the app is closed; IndexedDB transactions are committed to disk.
+function loadLocal() {
   try {
     const raw = localStorage.getItem(KEY);
     if (raw) return { ...DEFAULTS(), ...JSON.parse(raw) };
   } catch (e) { console.warn('load failed', e); }
-  return DEFAULTS();
+  return null;
 }
-export function save() {
-  S.updated = Date.now();
-  try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { console.warn('save failed', e); }
+let dbp = null;
+function db() {
+  if (!dbp) dbp = new Promise((res, rej) => {
+    if (!('indexedDB' in window)) return rej(new Error('no idb'));
+    const r = indexedDB.open('habla', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('kv');
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+  return dbp;
 }
+async function idbGet() {
+  const d = await db();
+  return new Promise((res, rej) => { const q = d.transaction('kv').objectStore('kv').get(KEY); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+}
+async function idbSet(json) {
+  const d = await db();
+  return new Promise((res, rej) => {
+    const t = d.transaction('kv', 'readwrite', { durability: 'strict' });
+    t.objectStore('kv').put(json, KEY);
+    t.oncomplete = () => res(); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error);
+  });
+}
+export let lastSaved = 0;
+// Call once at startup: picks whichever copy is newest.
+export async function init() {
+  try {
+    const raw = await Promise.race([idbGet(), new Promise((r) => setTimeout(() => r(null), 1500))]);
+    if (raw) {
+      const fromDb = { ...DEFAULTS(), ...JSON.parse(raw) };
+      const local = loadLocal();
+      if (!local || (fromDb.updated || 0) > (local.updated || 0)) S = fromDb;
+    }
+  } catch (e) { console.warn('idb load failed', e); }
+  try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) { /* ignore */ }
+  // Re-save so both stores hold the same, newest copy.
+  if (S.onboarded) write();
+}
+function write() {
+  const json = JSON.stringify(S);
+  try { localStorage.setItem(KEY, json); } catch (e) { console.warn('save failed', e); }
+  idbSet(json).then(() => { lastSaved = Date.now(); }).catch((e) => console.warn('idb save failed', e));
+}
+export function save() { S.updated = Date.now(); write(); }
+// Flush when the app is hidden or closed (iOS rarely fires unload).
+const flush = () => { if (S.onboarded) write(); };
+document.addEventListener('visibilitychange', () => { if (document.hidden) flush(); });
+window.addEventListener('pagehide', flush);
 export function reset() { S = DEFAULTS(); save(); }
 
 export function today() {
